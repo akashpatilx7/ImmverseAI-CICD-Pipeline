@@ -1,0 +1,26 @@
+# node_modules reinstalled inside container
+node_modules/
+npm-debug.log*
+
+# never bake secrets into the image
+.env
+.env.local
+.env.*.local
+
+# test artifacts - not needed in production
+coverage/
+tests/
+*.test.js
+*.spec.js
+
+.git/
+.gitignore
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+logs/
+*.log
+dist/
+build/

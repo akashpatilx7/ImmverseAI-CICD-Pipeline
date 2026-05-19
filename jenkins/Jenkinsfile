@@ -1,0 +1,160 @@
+pipeline {
+
+  agent any
+
+  environment {
+    APP_NAME         = 'sample-cicd-app'
+    AWS_REGION       = 'us-east-1'
+    AWS_ACCOUNT_ID   = credentials('aws-account-id')
+    ECR_REPO_URI     = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${APP_NAME}"
+    IMAGE_TAG        = "${env.GIT_COMMIT?.take(7) ?: 'latest'}"
+    IMAGE_FULL       = "${ECR_REPO_URI}:${IMAGE_TAG}"
+    IMAGE_LATEST     = "${ECR_REPO_URI}:latest"
+    K8S_NAMESPACE       = 'default'
+    K8S_DEPLOYMENT_NAME = 'sample-app'
+    K8S_CONTAINER_NAME  = 'sample-app-container'
+  }
+
+  options {
+    buildDiscarder(logRotator(numToKeepStr: '10'))
+    timeout(time: 30, unit: 'MINUTES')
+    timestamps()
+    disableConcurrentBuilds()
+  }
+
+  triggers {
+    githubPush()
+    // pollSCM('H/5 * * * *')
+  }
+
+  stages {
+
+    stage('Checkout') {
+      steps {
+        echo "branch: ${env.BRANCH_NAME ?: 'unknown'} | commit: ${env.GIT_COMMIT ?: 'unknown'}"
+        checkout scm
+        sh 'git log --oneline -5'
+      }
+    }
+
+    stage('Build Docker Image') {
+      steps {
+        echo "building ${IMAGE_FULL}"
+        dir('app') {
+          sh """
+            docker build \\
+              --build-arg NODE_ENV=production \\
+              --build-arg APP_VERSION=${IMAGE_TAG} \\
+              --tag ${IMAGE_FULL} \\
+              --tag ${IMAGE_LATEST} \\
+              --label "build.number=${env.BUILD_NUMBER}" \\
+              --label "git.commit=${env.GIT_COMMIT}" \\
+              .
+          """
+        }
+        sh "docker images ${ECR_REPO_URI}"
+      }
+    }
+
+    stage('Test') {
+      steps {
+        sh """
+          docker run --rm \\
+            --name ${APP_NAME}-test-${BUILD_NUMBER} \\
+            --env NODE_ENV=test \\
+            ${IMAGE_FULL} \\
+            npm test -- --reporters=default
+        """
+      }
+      post {
+        always {
+          echo "test stage result: ${currentBuild.currentResult}"
+        }
+        failure {
+          echo "tests failed - skipping push"
+        }
+      }
+    }
+
+    stage('Push Image to ECR') {
+      when {
+        anyOf {
+          branch 'main'
+          branch 'master'
+        }
+      }
+      steps {
+        withCredentials([[
+          $class: 'AmazonWebServicesCredentialsBinding',
+          credentialsId: 'aws-credentials',
+          accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+          secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+        ]]) {
+          sh """
+            aws ecr get-login-password --region ${AWS_REGION} | \\
+              docker login --username AWS --password-stdin ${ECR_REPO_URI}
+
+            docker push ${IMAGE_FULL}
+            docker push ${IMAGE_LATEST}
+
+            echo "pushed: ${IMAGE_FULL}"
+          """
+        }
+      }
+    }
+
+    stage('Deploy to Kubernetes') {
+      when {
+        anyOf {
+          branch 'main'
+          branch 'master'
+        }
+      }
+      steps {
+        echo "deploying ${IMAGE_TAG} to ${K8S_NAMESPACE}"
+        withCredentials([file(credentialsId: 'kubeconfig-creds', variable: 'KUBECONFIG')]) {
+          sh """
+            kubectl get deployment ${K8S_DEPLOYMENT_NAME} --namespace ${K8S_NAMESPACE}
+
+            kubectl set image deployment/${K8S_DEPLOYMENT_NAME} \\
+              ${K8S_CONTAINER_NAME}=${IMAGE_FULL} \\
+              --namespace ${K8S_NAMESPACE}
+
+            kubectl rollout status deployment/${K8S_DEPLOYMENT_NAME} \\
+              --namespace ${K8S_NAMESPACE} \\
+              --timeout=5m
+
+            kubectl get pods --namespace ${K8S_NAMESPACE} --selector app=sample-app
+          """
+        }
+      }
+      post {
+        failure {
+          withCredentials([file(credentialsId: 'kubeconfig-creds', variable: 'KUBECONFIG')]) {
+            sh """
+              echo "deploy failed, rolling back..."
+              kubectl rollout undo deployment/${K8S_DEPLOYMENT_NAME} --namespace ${K8S_NAMESPACE}
+              kubectl rollout status deployment/${K8S_DEPLOYMENT_NAME} --namespace ${K8S_NAMESPACE} --timeout=3m
+            """
+          }
+        }
+      }
+    }
+
+  }
+
+  post {
+    always {
+      sh 'docker image prune -f --filter "dangling=true" || true'
+      cleanWs()
+    }
+    success {
+      echo "pipeline done - image ${IMAGE_TAG} deployed"
+    }
+    failure {
+      echo "pipeline failed - check logs: ${env.BUILD_URL}"
+      // slackSend channel: '#deployments', message: "FAILED: ${env.JOB_NAME} #${env.BUILD_NUMBER}"
+    }
+  }
+
+}
